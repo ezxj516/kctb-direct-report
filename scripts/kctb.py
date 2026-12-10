@@ -14,12 +14,21 @@
 凭证通过环境变量或交互输入，不写入文件：
   KCTB_USER, KCTB_PASSWORD, KCTB_DWCODE, KCTB_HOST
 """
-import argparse, csv, json, os, subprocess, sys, tempfile, warnings
+import argparse, csv, json, os, ssl, subprocess, sys, tempfile, warnings
 
 warnings.filterwarnings('ignore', module='urllib3')
 
+# 管道/重定向下 Windows 会按 cp936 编码，读方按 UTF-8 解会乱码
+if not sys.stdout.isatty() and os.environ.get('PYTHONIOENCODING') is None:
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stderr.reconfigure(encoding='utf-8')
+    except AttributeError:
+        pass
+
 try:
     import requests
+    from requests.adapters import HTTPAdapter
     from lxml import html
     from openpyxl import load_workbook
 except ImportError:
@@ -78,9 +87,63 @@ def decode(resp):
     return resp.text
 
 
-def session(cookie_path):
+def _legacy_tls_adapter():
+    """站点仍是老 TLS 栈，Python 3.12 + OpenSSL 3 默认禁用 legacy 重协商。
+
+    KCTB_LEGACY_TLS=0 可关闭（站点升级后）。
+    """
+    ctx = ssl.create_default_context()
+    ctx.options |= getattr(ssl, 'OP_LEGACY_SERVER_CONNECT', 0x4)
+
+    class _Adapter(HTTPAdapter):
+        def init_poolmanager(self, *args, **kwargs):
+            kwargs['ssl_context'] = ctx
+            return super().init_poolmanager(*args, **kwargs)
+
+    return _Adapter()
+
+
+def new_session():
     s = requests.Session()
     s.headers.update({'User-Agent': UA})
+    if os.environ.get('KCTB_LEGACY_TLS', '1') != '0':
+        s.mount('https://', _legacy_tls_adapter())
+    return s
+
+
+def _is_login_page(resp):
+    text = resp.text if resp.text else ''
+    if 'signupForm' in text or 'validateCode' in text:
+        return True
+    try:
+        resp.json()
+        return False
+    except ValueError:
+        return True
+
+
+def _guard(resp, what):
+    """会话过期时服务端可能返回登录页 HTML，也可能返回 {code:"1", msg:"未登录或登录超时"}。"""
+    if _is_login_page(resp):
+        sys.exit(f'{what}失败：会话已过期，请重新运行 login')
+
+
+def payload(resp, what):
+    _guard(resp, what)
+    try:
+        data = resp.json()
+    except ValueError:
+        sys.exit(f'{what}失败：返回不是 JSON，请重新运行 login')
+    if isinstance(data, dict) and data.get('code') not in (None, 0, '0'):
+        msg = str(data.get('msg') or data.get('error') or '未知错误')
+        if '登录' in msg or '超时' in msg:
+            sys.exit(f'{what}失败：会话已过期（{msg}），请重新运行 login')
+        sys.exit(f'{what}失败：{msg}')
+    return data
+
+
+def session(cookie_path):
+    s = new_session()
     if not os.path.exists(cookie_path):
         sys.exit(f'未登录：{cookie_path} 不存在，先运行 login')
     for k, v in json.load(open(cookie_path)).items():
@@ -89,6 +152,8 @@ def session(cookie_path):
 
 
 def save_session(s, cookie_path):
+    parent = os.path.dirname(os.path.abspath(cookie_path))
+    os.makedirs(parent, exist_ok=True)
     json.dump(dict(s.cookies), open(cookie_path, 'w'))
 
 
@@ -124,8 +189,7 @@ def cmd_login(a):
     if not pwd:
         import getpass
         pwd = getpass.getpass('密码: ')
-    s = requests.Session()
-    s.headers.update({'User-Agent': UA})
+    s = new_session()
     for i in range(1, 9):
         img = s.get(f'{HOST}/captcha/captchaImage?type=char', timeout=20)
         path = os.path.join(tempfile.gettempdir(), 'kctb_captcha.jpg')
@@ -151,9 +215,9 @@ def cmd_login(a):
 # ---------- 表状态 ----------
 
 def sheet_list(s, year, tbtype):
-    r = s.post(f'{HOST}/tbsy/sylist', data={'pageSize': 20, 'pageNum': 1, 'year': year, 'tbtype': tbtype},
+    r = s.post(f'{HOST}/tbsy/sylist', data={'pageSize': 50, 'pageNum': 1, 'year': year, 'tbtype': tbtype},
                headers={'X-Requested-With': 'XMLHttpRequest'}, timeout=20)
-    return r.json()['rows']
+    return payload(r, '读取附表状态')['rows']
 
 
 def sheet_state(s, args, bbcode):
@@ -170,6 +234,7 @@ def sheet_state(s, args, bbcode):
 def fetch_form(s, path, params):
     r = s.get(f'{HOST}{path}', params=params, timeout=30)
     if 'name="xmname"' not in r.text and 'name="zycz"' not in r.text:
+        _guard(r, f'打开填报表单 {path}')
         sys.exit(f'打开填报表单失败 {path}：{decode(r)[:200]}')
     return r.text
 
@@ -221,7 +286,7 @@ def post_save(s, url, pairs, referer, apply_):
 
 # ---------- 地区 ----------
 
-def resolve_area(s, prov_name, city_name, county_name):
+def resolve_area(s, prov_name, city_name, county_name, strict_county=True):
     sf = next((r['省码'] for r in read_dict('省份.csv') if r['省份'] == prov_name), None)
     if not sf:
         sys.exit(f'省份不在字典：{prov_name}')
@@ -244,7 +309,9 @@ def resolve_area(s, prov_name, city_name, county_name):
         data = s.get(f'{HOST}/dwzd/qxList', params={'szcode': city_code}, timeout=20).json()
         county = next((d['cantcode'] for d in data if d.get('cantname') == county_name), '')
         if not county:
-            sys.exit(f'县区不在字典：{city_name}/{county_name}')
+            if strict_county:
+                sys.exit(f'县区不在字典：{city_name}/{county_name}（系统字典可能陈旧）')
+            print(f'⚠ 县区「{county_name}」不在字典，留空继续', file=sys.stderr)
     return sf, city_code, county
 
 
@@ -282,6 +349,39 @@ def sheet_rows(path, worksheet, group=True):
 
 # ---------- 各表保存 ----------
 
+def pick(projects, args):
+    wanted = getattr(args, 'project', None)
+    if not wanted:
+        return projects
+    if wanted not in projects:
+        sys.exit(f'模板里没有项目「{wanted}」，现有：' + '、'.join(list(projects)[:5]))
+    return {wanted: projects[wanted]}
+
+
+def run_projects(projects, args, fn):
+    """逐项目执行：单条失败不中断整批，最后汇总。"""
+    ok, fail = [], []
+    items = pick(projects, args)
+    for name in items:
+        try:
+            fn(name, items[name])
+            ok.append(name)
+        except SystemExit as e:
+            fail.append((name, str(e)))
+            print(f'✗ {name}：{e}', file=sys.stderr)
+        except Exception as e:
+            fail.append((name, f'{type(e).__name__}: {e}'))
+            print(f'✗ {name}：{type(e).__name__}: {e}', file=sys.stderr)
+    print(f'\n完成 {len(ok)} 条，失败 {len(fail)} 条')
+    for n, why in fail:
+        print(f'  失败：{n} — {why}')
+    return {'ok': ok, 'fail': fail}
+
+
+AREA7_PARAMS = '/zrzydc/zrzydctb'
+AREA11_PARAMS = '/jcdzfb/jcdzfbtb'
+
+
 def save1(s, args, st, apply_):
     projects = sheet_rows(args.xlsx, '附表1')
     form = fetch_form(s, '/jcdzdc/jcdzdctb',
@@ -289,26 +389,27 @@ def save1(s, args, st, apply_):
                        'statusid': st['statusid'], 'dwcode': args.dwcode, 'btitle': '', 'dwlbcode': '0'})
     xl = read_dict('附表1_小类.csv')
     blc = read_dict('附表1_比例尺.csv')
-    for name, items in projects.items():
+
+    def do(name, items):
         p = items[0]
         sf, city, county = resolve_area(s, p['省份'], p['市州'], p['县区'])
         dl = DL1.get(str(p['资金指向大类']).strip())
         xl_hit = next((r for r in xl if r['名称'] == str(p['资金指向小类']).strip()), None)
         if not dl or not xl_hit:
-            sys.exit(f'{name}：资金大类/小类不在字典')
+            sys.exit('资金大类/小类不在字典')
         xl_code = xl_hit['小类码']
         blc_hit = next((r for r in blc if r['小类码'] == xl_code and r['比例尺名称'] == str(p['资金指向比例尺']).strip()), None)
         if not blc_hit:
-            sys.exit(f'{name}：比例尺不属于所选小类')
+            sys.exit('比例尺不属于所选小类')
         blc_code = blc_hit['比例尺码']
         by_row = {}
         for it in items:
             code = str(it.get('工作类别码') or '').split('.')[0].zfill(4)
             if code not in ROWS1:
-                sys.exit(f'{name}：工作类别码 {code} 不在 31 行内')
+                sys.exit(f'工作类别码 {code} 不在 31 行内')
             by_row[code] = it
         if xl_code not in by_row:
-            sys.exit(f'{name}：资金指向小类 {xl_code} 没有对应的数据行')
+            sys.exit(f'资金指向小类 {xl_code} 没有对应的数据行')
         funds = [num(p.get(k), True) or '0.0' for k in ('中央财政(万元)', '地方财政(万元)', '社会资金(万元)')]
         ov = {'xmname': name, 'xmcate': '1' if str(p.get('项目类别') or '').strip() == '续作' else '0',
               'sssf': sf, 'ssds': city, 'ssxq': county,
@@ -331,6 +432,8 @@ def save1(s, args, st, apply_):
         msg = post_save(s, '/jcdzdc/saveData_2023', pairs, '/jcdzdc/jcdzdctb', apply_)
         print(f'{name}: {msg if apply_ else "dry-run 通过，" + str(len(pairs)) + " 个参数，矩阵行 " + xl_code}')
 
+    return run_projects(projects, args, do)
+
 
 def save6(s, args, st, apply_):
     projects = sheet_rows(args.xlsx, '附表6')
@@ -340,31 +443,31 @@ def save6(s, args, st, apply_):
                        'btitle': '', 'dwlbcode': '0'})
     xl = read_dict('附表6_小类.csv')
     blc = read_dict('附表6_比例尺.csv')
-    for name, items in projects.items():
+
+    def do(name, items):
         p = items[0]
         sf, city, county = resolve_area(s, p['省份'], p['市州'], p['县区'])
         dl = DL6.get(str(p['资金指向大类']).strip())
         xl_hit = next((r for r in xl if r['名称'] == str(p['资金指向小类']).strip()), None)
         if not dl or not xl_hit:
-            sys.exit(f'{name}：资金大类/小类不在字典')
+            sys.exit('资金大类/小类不在字典')
         xl_code = xl_hit['小类码']
         blc_hit = next((r for r in blc if r['小类码'] == xl_code and r['比例尺名称'] == str(p['资金指向比例尺']).strip()), None)
         if not blc_hit:
-            sys.exit(f'{name}：比例尺不属于所选小类')
+            sys.exit('比例尺不属于所选小类')
         blc_code = blc_hit['比例尺码']
         by_row = {}
         for it in items:
             code = str(it.get('工作类别码') or '').split('.')[0].zfill(4)
             if code not in ROWS6:
-                sys.exit(f'{name}：工作类别码 {code} 不在 15 行内')
+                sys.exit(f'工作类别码 {code} 不在 15 行内')
             by_row[code] = it
         if xl_code not in by_row:
-            sys.exit(f'{name}：资金指向小类 {xl_code} 没有对应的数据行')
-
+            sys.exit(f'资金指向小类 {xl_code} 没有对应的数据行')
         lon = [parse_dms(p.get(f'经度{i}')) for i in range(1, 5)]
         lat = [parse_dms(p.get(f'纬度{i}')) for i in range(1, 5)]
         if lon[0] != lon[3] or lat[0] != lat[3]:
-            sys.exit(f'{name}：附表6 要求第 4 点与第 1 点相同（首尾闭合）')
+            sys.exit('附表6 要求第 4 点与第 1 点相同（首尾闭合）')
         funds = [num(p.get(k), True) or '0.0' for k in ('中央财政(万元)', '地方财政(万元)', '社会资金(万元)')]
         ov = {'xmname': name, 'xmcate': '1' if str(p.get('项目类别') or '').strip() == '续作' else '0',
               'sssf': sf, 'ssds': city, 'fzrxm': p.get('负责人姓名') or '', 'fzrdh': str(p.get('负责人手机') or ''),
@@ -385,26 +488,66 @@ def save6(s, args, st, apply_):
         msg = post_save(s, '/sgh/saveData_2023', pairs, '/sgh/sghtb', apply_)
         print(f'{name}: {msg if apply_ else "dry-run 通过，" + str(len(pairs)) + " 个参数，矩阵行 " + xl_code}')
 
+    return run_projects(projects, args, do)
+
+
+def _single_row_common(s, args, st, path, form_params, ov, post, referer, apply_, name):
+    # 单行表的隐藏域是「新增一条」的占位主键，每条必须重取表单
+    form = fetch_form(s, path, form_params)
+    pairs = build_payload(form, ov)
+    msg = post_save(s, post, pairs, referer, apply_)
+    print(f'{name}: {msg if apply_ else "dry-run 通过，" + str(len(pairs)) + " 个参数"}')
+
 
 def save7(s, args, st, apply_):
     projects = sheet_rows(args.xlsx, '附表7')
-    form = fetch_form(s, '/zrzydc/zrzydctb',
-                      {'bbcode': 7, 'year': args.year, 'tbtype': args.tbtype, 'bbstatus': st['bbstatus'],
-                       'statusid': st['statusid'], 'dwcode': args.dwcode, 'btitle': '', 'dwlbcode': '0'})
-    for name, items in projects.items():
+
+    def do(name, items):
         p = items[0]
-        sf, city, county = resolve_area(s, p['省份'], p['市州'], p['县区'])
+        sf, city, county = resolve_area(s, p['省份'], p['市州'], p['县区'], strict_county=False)
         dl = DL7.get(str(p['工作大类']).strip())
         if not dl:
-            sys.exit(f'{name}：工作大类不在字典')
+            sys.exit('工作大类不在字典')
         funds = [num(p.get(k), True) or '0.0' for k in ('中央财政(万元)', '地方财政(万元)', '社会资金(万元)')]
-        ov = {'xmname': name, 'sssf': sf, 'ssds': city, 'ssxq': county,
+        ov = {'xmname': name, 'sssf': sf, 'ssds': city,
               'fzrxm': p.get('负责人姓名') or '', 'fzrdh': str(p.get('负责人手机') or ''),
               'zycz': funds[0], 'dfcz': funds[1], 'shzj': funds[2], 'zjzxdl': dl,
               'sfzjtr': '1' if all(float(x) == 0 for x in funds) else ''}
-        pairs = build_payload(form, ov)
-        msg = post_save(s, '/zrzydc/saveData_2023', pairs, '/zrzydc/zrzydctb', apply_)
-        print(f'{name}: {msg if apply_ else "dry-run 通过，" + str(len(pairs)) + " 个参数"}')
+        if county:
+            ov['ssxq'] = county
+        _single_row_common(s, args, st, '/zrzydc/zrzydctb',
+                           {'bbcode': 7, 'year': args.year, 'tbtype': args.tbtype, 'bbstatus': st['bbstatus'],
+                            'statusid': st['statusid'], 'dwcode': args.dwcode, 'btitle': '', 'dwlbcode': '0'},
+                           ov, '/zrzydc/saveData_2023', '/zrzydc/zrzydctb', apply_, name)
+
+    return run_projects(projects, args, do)
+
+
+def save11(s, args, st, apply_):
+    projects = sheet_rows(args.xlsx, '附表1-1')
+    xl = {'地质科学研究': '08', '技术方法创新': '09', '各类报告编写': '11'}
+
+    def do(name, items):
+        p = items[0]
+        sf, city, county = resolve_area(s, p['省份'], p['市州'], p.get('县区'), strict_county=False)
+        dl = xl.get(str(p.get('资金大类') or '').strip())
+        if not dl:
+            sys.exit('资金大类不在字典（地质科学研究/技术方法创新/各类报告编写）')
+        funds = [num(p.get(k), True) or '0.0' for k in ('中央财政(万元)', '地方财政(万元)', '社会资金(万元)')]
+        ov = {'xmname': name, 'xmcate': '1' if str(p.get('项目类别') or '').strip() == '续作' else '0',
+              'sssf': sf, 'ssds': city,
+              'fzrxm': p.get('负责人姓名') or '', 'fzrdh': str(p.get('负责人手机') or ''),
+              'zycz': funds[0], 'dfcz': funds[1], 'shzj': funds[2], 'zjzxdl': dl,
+              'zt': num(p.get('钻探(米)'), True) or '0.0', 'kt': num(p.get('坑探(米)'), True) or '0.0',
+              'ct': num(p.get('槽探(m³)'), True) or '0.0', 'qj': num(p.get('浅井(米)'), True) or '0.0',
+              'bz': str(p.get('备注') or ''),
+              'sfzjtr': '1' if all(float(x) == 0 for x in funds) else ''}
+        _single_row_common(s, args, st, '/jcdzfb/jcdzfbtb',
+                           {'bbcode': 11, 'year': args.year, 'tbtype': args.tbtype, 'bbstatus': st['bbstatus'],
+                            'statusid': st['statusid'], 'dwcode': args.dwcode, 'btitle': '', 'dwlbcode': '0'},
+                           ov, '/jcdzfb/saveData_2023', '/jcdzfb/jcdzfbtb', apply_, name)
+
+    return run_projects(projects, args, do)
 
 
 def save10(s, args, apply_):
@@ -445,22 +588,23 @@ def save9(s, args, st, apply_):
                        'statusid': st['statusid'], 'outsideid': '', 'dwcode': args.dwcode,
                        'btitle': '', 'dwlbcode': '0'})
     countries = {r['国家名称']: r['国家码'] for r in read_dict('国家.csv')}
-    for name, items in projects.items():
+
+    def do(name, items):
         p = items[0]
         xmlx = XMLX9.get(str(p['项目类型']).strip())
         jd = JD9.get(str(p['项目所处阶段']).strip())
         if not xmlx or not jd:
-            sys.exit(f'{name}：项目类型或所处阶段不在枚举')
+            sys.exit('项目类型或所处阶段不在枚举')
         concode = str(p.get('国家码') or '').strip() or countries.get(str(p['项目所在国家']).strip(), '')
         if not concode:
-            sys.exit(f'{name}：国家不在字典，请在模板填国家码')
+            sys.exit('国家不在字典，请在模板填国家码')
         rows_m = mine.get(name, [])
         rows_l = lj.get(name, [])
         if not rows_m or not rows_l:
-            sys.exit(f'{name}：附表9 要求本年矿种与累计矿种各至少 1 行')
+            sys.exit('附表9 要求本年矿种与累计矿种各至少 1 行')
 
         def bucket(src):
-            out = {k: [] for k in ('zcname', 'name', 'code', 'pjpw', 'a', 'b', 'scale', 'dtype', 'xtype')}
+            out = {k: [] for k in ('zcname', 'name', 'code', 'pjpw', 'a', 'b', 'scale')}
             for i, r in enumerate(src):
                 kz = lookup_mineral(str(r['矿种名称']).strip(), r.get('矿种码'))
                 out['zcname'].append('主要矿种' if i == 0 else '次要矿种')
@@ -470,8 +614,6 @@ def save9(s, args, st, apply_):
                 out['a'].append(num(r.get('已提交'), True))
                 out['b'].append(num(r.get('已控制'), True))
                 out['scale'].append(scale_of(r.get('已提交'), r.get('已控制'), kz['dtype'], kz['xtype']))
-                out['dtype'].append(kz['dtype'] or '')
-                out['xtype'].append(kz['xtype'] or '')
             return out
 
         m, l = bucket(rows_m), bucket(rows_l)
@@ -494,6 +636,8 @@ def save9(s, args, st, apply_):
         msg = post_save(s, '/jwkczykc/saveData', pairs, '/jwkczykc/jwkczykctb', apply_)
         print(f'{name}: {msg if apply_ else "dry-run 通过，" + str(len(pairs)) + " 个参数"}')
 
+    return run_projects(projects, args, do)
+
 
 def save2(s, args, st, apply_):
     projects = sheet_rows(args.xlsx, '附表2')
@@ -502,20 +646,21 @@ def save2(s, args, st, apply_):
     form = fetch_form(s, '/tb02/probase',
                       {'bbcode': 2, 'year': args.year, 'tbtype': args.tbtype, 'dwlbcode': '',
                        'bbstatus': st['bbstatus'], 'statusid': st['statusid'], 'dwcode': args.dwcode, 'btitle': ''})
-    funds = read_dict('财政投入.csv')
-    zy = {r['名称']: r['码'] for r in funds if r['类型'] == '中央财政'}
-    df = {r['名称']: r['码'] for r in funds if r['类型'] == '地方财政'}
-    for name, items in projects.items():
+    funds_dict = read_dict('财政投入.csv')
+    zy = {r['名称']: r['码'] for r in funds_dict if r['类型'] == '中央财政'}
+    df = {r['名称']: r['码'] for r in funds_dict if r['类型'] == '地方财政'}
+
+    def do(name, items):
         p = items[0]
         sf, city, county = resolve_area(s, p['省份'], p['市州'], p['县区'])
         if not mine.get(name) or not lj.get(name):
-            sys.exit(f'{name}：附表2 要求本年矿种与累计矿种各至少 1 行')
+            sys.exit('附表2 要求本年矿种与累计矿种各至少 1 行')
         bnwc = '1' if str(p.get('本年完成阶段性勘查矿产地') or '').strip() == '是' else '0'
         zdcg = '0' if str(p.get('重要成果项目') or '').strip() == '是' else '1'
         bnxfx = {'新发现矿产地': '0', '提高规模级别矿产地': '1', '都不是': '2'}.get(
             str(p.get('新增矿产地类型') or '都不是').strip(), '2')
         if (bnwc == '1' or zdcg == '0') and not str(p.get('附件文件路径') or '').strip():
-            sys.exit(f'{name}：附件为必传项，脚本暂只支持在系统中手工上传附件')
+            sys.exit('附件为必传项，请先在系统中手工上传')
 
         def bucket(src, ljrow=False):
             keys = (('zcnamelj', 'kz_jldwlj', 'kzxlcodelj', 'tmzyllj', 'kzzyllj', 'tdzyllj', 'gmstrlj', 'jdcodelj')
@@ -528,23 +673,17 @@ def save2(s, args, st, apply_):
                 jd = JD2.get(str(r.get('勘查阶段') or '').strip() or '普查', '0')
                 head = '主要矿种' if i == 0 else '次要矿种'
                 if ljrow:
-                    out['zcnamelj'].append(head)
-                    out['kz_jldwlj'].append(disp)
-                    out['kzxlcodelj'].append(kz['矿种码'])
+                    out['zcnamelj'].append(head); out['kz_jldwlj'].append(disp); out['kzxlcodelj'].append(kz['矿种码'])
                     out['tmzyllj'].append(num(r.get('探明资源量'), True))
                     out['kzzyllj'].append(num(r.get('控制资源量'), True))
                     out['tdzyllj'].append(num(r.get('推断资源量'), True))
-                    out['gmstrlj'].append(sc)
-                    out['jdcodelj'].append(jd)
+                    out['gmstrlj'].append(sc); out['jdcodelj'].append(jd)
                 else:
-                    out['zcname'].append(head)
-                    out['jldw'].append(disp)
-                    out['kzxlcode'].append(kz['矿种码'])
+                    out['zcname'].append(head); out['jldw'].append(disp); out['kzxlcode'].append(kz['矿种码'])
                     out['tmzyl'].append(num(r.get('探明资源量'), True))
                     out['kzzyl'].append(num(r.get('控制资源量'), True))
                     out['tdzyl'].append(num(r.get('推断资源量'), True))
-                    out['gmstr'].append(sc)
-                    out['jdcode'].append(jd)
+                    out['gmstr'].append(sc); out['jdcode'].append(jd)
             return out
 
         m, l = bucket(mine[name]), bucket(lj[name], True)
@@ -570,14 +709,12 @@ def save2(s, args, st, apply_):
         lat = [str(p.get(f'纬度{i}') or '').strip() for i in range(1, 5)]
         if any(lon) or any(lat):
             if not all(lon) or not all(lat):
-                sys.exit(f'{name}：坐标须四组都填')
+                sys.exit('坐标须四组都填')
             for i, suffix in enumerate(['', '1', '2', '3']):
                 ov['lonD' + suffix], ov['lonF' + suffix], ov['lonM' + suffix], ov['lonMx' + suffix] = parse_dms(lon[i])
                 ov['latD' + suffix], ov['latF' + suffix], ov['latM' + suffix], ov['latMx' + suffix] = parse_dms(lat[i])
         pairs = build_payload(form, ov)
         kyq = [x.strip() for x in str(p.get('矿业权编号') or '').replace('；', ';').split(';') if x.strip()]
-        if kyq:
-            pairs = expand(pairs, {'kyqid': kyq})
         pairs = expand(pairs, {'zcname': m['zcname'], 'jldw': m['jldw'], 'kzxlcode': m['kzxlcode'],
                                'tmzyl': m['tmzyl'], 'kzzyl': m['kzzyl'], 'tdzyl': m['tdzyl'],
                                'gmstr': m['gmstr'], 'jdcode': m['jdcode'], 'kyqid': kyq,
@@ -586,6 +723,8 @@ def save2(s, args, st, apply_):
                                'gmstrlj': l['gmstrlj'], 'jdcodelj': l['jdcodelj']})
         msg = post_save(s, '/tb02/saveData_2023', pairs, '/tb02/probase', apply_)
         print(f'{name}: {msg if apply_ else "dry-run 通过，" + str(len(pairs)) + " 个参数"}')
+
+    return run_projects(projects, args, do)
 
 
 def lookup_mineral(name, code=None):
@@ -621,6 +760,7 @@ def scale_of(a, b, dtype, xtype):
 LIST = {
     1: ('/jcdzdc/selectJcdzdcList', 'surveyid', {'bbcode': 1}),
     2: ('/tb02/proList', 'baseid', {'bbcode': 2}),
+    11: ('/jcdzfb/selectJcdzfbList', 'surveyid', {'bbcode': 11}),
     6: ('/sghList/list', 'waterid', {'bbcode': 6}),
     7: ('/zrzydc/selectZrzydcList', 'zrzyid', {'bbcode': 7}),
     9: ('/jwkczykcList/list', 'outsideid', {'bbcode': 9}),
@@ -629,8 +769,9 @@ DELETE = {
     1: ('/jcdzdc/deleteData', {'bbcode': 1, 'id_key': 'surveyid'}),
     2: ('/tb02/deleteData', {'bbcode': 2, 'id_key': 'baseid'}),
     6: ('/sghList/remove', {'bbcode': 6}),
-    7: ('/zrzydc/deleteData', {'bbcode': 7}),
+    7: ('/zrzydc/deleteData', {'bbcode': 7, 'id_key': 'zrzyid'}),
     9: ('/jwkczykcList/remove', {'bbcode': 9}),
+    11: ('/jcdzfb/deleteData', {'bbcode': 11, 'id_key': 'surveyid'}),
 }
 
 
@@ -640,11 +781,13 @@ def cmd_list(a):
         sys.exit('附表10 是单位级单条记录，直接打开表单查看即可')
     path, key, extra = LIST[a.sheet]
     st = sheet_state(s, a, a.sheet)
-    data = {'pageSize': 200, 'pageNum': 1, 'year': a.year, 'tbtype': a.tbtype,
+    data = {'pageSize': 1000, 'pageNum': 1, 'year': a.year, 'tbtype': a.tbtype,
             'statusid': st['statusid'], 'dwcode': a.dwcode, **extra}
     r = s.post(f'{HOST}{path}', data=data, headers={'X-Requested-With': 'XMLHttpRequest'}, timeout=30)
-    rows = r.json().get('rows', [])
-    print(f'共 {len(rows)} 条')
+    data_out = payload(r, '回读记录')
+    rows = data_out.get('rows', [])
+    total = data_out.get('total', len(rows))
+    print(f'共 {total} 条' + ('' if total == len(rows) else f'（本次取回 {len(rows)} 条）'))
     for row in rows:
         print(f"  {key}={row.get(key)}  {row.get('xmname')}  bbstatus={row.get('bbstatus')}")
 
@@ -654,12 +797,14 @@ def cmd_delete(a):
         sys.exit('删除会真正删掉数据，确认无误后加 --yes')
     s = session(a.cookie)
     path, extra = DELETE[a.sheet]
-    id_key = extra.pop('id_key', 'ids')
+    id_key = extra.get('id_key', 'ids')
+    fields = {k: v for k, v in extra.items() if k != 'id_key'}
     st = sheet_state(s, a, a.sheet)
     data = {id_key: a.record, 'year': a.year, 'tbtype': a.tbtype, 'statusid': st['statusid'],
-            'dwcode': a.dwcode, **extra}
+            'dwcode': a.dwcode, **fields}
     r = s.post(f'{HOST}{path}', data=data, headers={'X-Requested-With': 'XMLHttpRequest'}, timeout=30)
-    print('删除结果：', decode(r).strip())
+    print('删除返回：', decode(r).strip() or '（空）')
+    print('返回文本不可信，请用 list 回读确认')
 
 
 def cmd_sheets(a):
@@ -760,7 +905,7 @@ def main():
     p.set_defaults(func=cmd_sheets)
 
     p = sub.add_parser('save', parents=[common], help='导入模板，默认 dry-run')
-    p.add_argument('sheet', type=int, choices=[1, 2, 6, 7, 9, 10], help='附表号')
+    p.add_argument('sheet', type=int, choices=[1, 2, 6, 7, 9, 10, 11], help='附表号（11 = 附表1-1）')
     p.add_argument('--xlsx', required=True)
     p.add_argument('--year', required=True)
     p.add_argument('--tbtype', required=True)
@@ -769,13 +914,13 @@ def main():
     p.set_defaults(func=cmd_save)
 
     p = sub.add_parser('list', parents=[common], help='回读已保存记录')
-    p.add_argument('sheet', type=int, choices=[1, 2, 6, 7, 9, 10])
+    p.add_argument('sheet', type=int, choices=[1, 2, 6, 7, 9, 10, 11])
     p.add_argument('--year', required=True)
     p.add_argument('--tbtype', required=True)
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser('delete', parents=[common], help='删除记录（需 --yes）')
-    p.add_argument('sheet', type=int, choices=[1, 2, 6, 7, 9])
+    p.add_argument('sheet', type=int, choices=[1, 2, 6, 7, 9, 11])
     p.add_argument('--year', required=True)
     p.add_argument('--tbtype', required=True)
     p.add_argument('--record', required=True, help='记录主键')
@@ -803,8 +948,30 @@ def cmd_save(a):
     if a.sheet == 10:
         save10(s, a, a.apply)
         return
-    handler = {1: save1, 2: save2, 6: save6, 7: save7, 9: save9}[a.sheet]
-    handler(s, a, st, a.apply)
+    handler = {1: save1, 2: save2, 6: save6, 7: save7, 9: save9, 11: save11}[a.sheet]
+    result = handler(s, a, st, a.apply)
+    if a.apply and result and result['ok']:
+        check_count(s, a, st, a.sheet, len(result['ok']))
+
+
+def count_records(s, a, st):
+    path, _key, extra = LIST[a.sheet]
+    data = {'pageSize': 1, 'pageNum': 1, 'year': a.year, 'tbtype': a.tbtype,
+            'statusid': st['statusid'], 'dwcode': a.dwcode, **extra}
+    r = s.post(f'{HOST}{path}', data=data, headers={'X-Requested-With': 'XMLHttpRequest'}, timeout=30)
+    out = payload(r, '回读条数')
+    return out.get('total', 0), out.get('rows', [])
+
+
+def check_count(s, a, st, sheet, submitted):
+    """系统对同名项目静默去重，接口仍报成功；只能靠回读条数发现。"""
+    total, rows = count_records(s, a, st)
+    print(f'\n库内现有 {total} 条，本次提交 {submitted} 条')
+    if total < submitted:
+        missing = submitted - total
+        names = [r.get('xmname') for r in rows if r.get('xmname')]
+        print(f'⚠ 少 {missing} 条：可能是同名项目被系统静默去重（接口仍返回成功）')
+        print('  请核对 Excel 里是否有完全重名的项目，或到系统里查看明细')
 
 
 if __name__ == '__main__':

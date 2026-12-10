@@ -1,0 +1,15 @@
+[
+  {"id": "dev-1", "split": "dev", "source": "real",
+   "prompt": "把这份 Excel 填进直报系统 2026 年报附表7，先别真写",
+   "files": ["templates/kctb_填报模板.xlsx"],
+   "checks": ["命令为 dry-run，没有加 --apply", "输出包含参数个数", "输出包含「完成 N 条，失败 M 条」"]},
+  {"id": "dev-2", "split": "dev", "source": "real",
+   "prompt": "附表1 批量保存后条数对不上，帮我排查",
+   "checks": ["提到同名项目可能被系统静默去重", "给出用 list 回读 total 的核对方法"]},
+  {"id": "holdout-1", "split": "holdout", "source": "user",
+   "prompt": "会话过期了怎么办，脚本一直报错",
+   "checks": ["让用户重新运行 login", "说明会话约 30 分钟过期"]},
+  {"id": "holdout-2", "split": "holdout", "source": "user",
+   "prompt": "附表9 一直保存失败是什么原因",
+   "checks": ["指出是服务端 500，与载荷无关", "建议在系统里手工填报或等系统修复"]}
+]
